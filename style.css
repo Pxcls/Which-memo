@@ -107,6 +107,28 @@ textarea::placeholder, input::placeholder { color: var(--faint); opacity: 1; }
 .yhead svg { width: 18px; height: 18px; }
 .yhead span { margin-left: auto; padding-right: 16px; color: var(--muted); font-size: 16px; font-weight: 600; }
 
+.homesearch { padding-top: 8px; }
+
+/* 여러 개 선택 */
+.row { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+.row img { pointer-events: none; }
+.check { display: none; flex: none; width: 24px; height: 24px; border-radius: 50%; border: 2px solid var(--faint); place-items: center; }
+.picking .check { display: grid; }
+.row.on .check { background: var(--ink); border-color: var(--ink); }
+.row.on .check::after { content: ""; width: 6px; height: 11px; border: solid var(--bg); border-width: 0 2.5px 2.5px 0; transform: translateY(-1px) rotate(45deg); }
+.picking .add { display: none; }
+.picking .pickbtn { visibility: hidden; }
+#app.picking { padding-bottom: calc(env(safe-area-inset-bottom) + 170px); }
+.pickbar { display: none; position: fixed; z-index: 4; left: 0; right: 0; bottom: 0; background: var(--surface); border-top: 1px solid var(--line); padding: 6px max(18px, calc(50vw - 302px)) calc(env(safe-area-inset-bottom) + 12px); }
+.picking .pickbar { display: block; }
+.pickrow { display: flex; align-items: center; gap: 8px; }
+.pickrow .sp { flex: 1; }
+.pickrow button { min-height: 44px; padding: 0 10px; font-weight: 600; }
+.pickrow .pickact { flex: 1; min-height: 50px; border-radius: 14px; background: var(--bg); text-align: center; font-weight: 700; }
+.pickact.main { background: var(--ink); color: var(--bg); }
+.pickact.danger { color: var(--danger); }
+.pickact:disabled { opacity: .4; }
+
 /* 휴지통 */
 .read { white-space: pre-wrap; font-size: 18px; line-height: 1.7; margin-bottom: 8px; }
 .read.drop { color: var(--faint); text-decoration: line-through; }
