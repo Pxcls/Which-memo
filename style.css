@@ -45,6 +45,9 @@ h2 { font-size: 17px; font-weight: 700; margin: 30px 0 10px; }
 .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
 .chip { min-height: 40px; padding: 5px 13px; border-radius: 20px; background: var(--surface); font-size: 15px; font-weight: 600; border: 1.5px solid var(--line); }
 .chip.on { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+.chip.auto { color: var(--muted); border-style: dashed; }
+.chip.auto.on { color: var(--bg); }
+.search { display: block; width: 100%; min-height: 46px; padding: 0 16px; margin-bottom: 12px; background: var(--surface); border-radius: 12px; }
 .seg { display: flex; background: var(--surface); border-radius: 12px; padding: 3px; margin-bottom: 12px; }
 .seg button { flex: 1; min-height: 40px; text-align: center; border-radius: 9px; font-weight: 600; font-size: 15px; }
 .seg .on { background: var(--inout); color: #fff; }
@@ -98,6 +101,20 @@ textarea::placeholder, input::placeholder { color: var(--faint); opacity: 1; }
 .entry { display: block; width: 100%; padding: 13px 16px; border-top: 1px solid var(--line); font-variant-numeric: tabular-nums; }
 .entry:first-child { border-top: 0; }
 .entry .in { color: var(--spend-t); font-weight: 700; } .entry .out { color: var(--scratch-t); font-weight: 700; }
+
+.year { margin-bottom: 14px; }
+.yhead { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 48px; font-size: 19px; font-weight: 700; }
+.yhead svg { width: 18px; height: 18px; }
+.yhead span { margin-left: auto; padding-right: 16px; color: var(--muted); font-size: 16px; font-weight: 600; }
+
+/* 휴지통 */
+.read { white-space: pre-wrap; font-size: 18px; line-height: 1.7; margin-bottom: 8px; }
+.read.drop { color: var(--faint); text-decoration: line-through; }
+.read[data-d="1"] { padding-left: 20px; } .read[data-d="2"] { padding-left: 40px; } .read[data-d="3"] { padding-left: 60px; }
+.read[data-d="4"] { padding-left: 80px; } .read[data-d="5"] { padding-left: 100px; } .read[data-d="6"] { padding-left: 120px; }
+.actions { margin-top: 32px; }
+.actions .danger { background: var(--surface); }
+.actions .opt { justify-content: center; }
 
 /* 질문창 */
 #layer:empty { display: none; }

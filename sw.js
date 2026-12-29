@@ -1,6 +1,6 @@
 // 앱 화면 파일만 폰에 저장해 두어 인터넷 없이도 열리게 합니다. 메모 내용은 다루지 않습니다.
 // 앱 파일을 고쳐서 다시 올릴 때는 아래 숫자를 하나 올려주세요.
-const CACHE = 'which-memo-v1';
+const CACHE = 'which-memo-v2';
 const FILES = ['./', './index.html', './style.css', './app.js', './manifest.webmanifest', './icon-180.png', './icon-512.png'];
 
 self.addEventListener('install', e => {

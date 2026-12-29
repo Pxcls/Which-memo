@@ -10,7 +10,8 @@ const DAYS = '일월화수목금토';
 const KINDS = { input: 'Input', output: 'Output', scratch: 'Scratching', spend: 'Spending log' };
 const FOLDERS = { inout: 'In & Out', scratch: 'Scratching', spend: 'Spending log' };
 const folderOf = k => (k === 'input' || k === 'output' ? 'inout' : k);
-const REF = 'Reference link';
+const URL_TAG = 'URL', NO_TAG = '태그 없음'; // 자동으로 붙는 태그. 저장하지 않고 메모 상태로 판단합니다.
+const RECENT = 5, TRASH_MAX = 20;
 
 function h(tag, props, ...kids) {
   const el = document.createElement(tag);
@@ -30,7 +31,7 @@ function icon(d) {
   const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
   p.setAttribute('d', d); s.append(p); return s;
 }
-const I = { plus: 'M12 5v14M5 12h14', dots: 'M5 12h.01M12 12h.01M19 12h.01', back: 'M15 5l-7 7 7 7' };
+const I = { plus: 'M12 5v14M5 12h14', dots: 'M5 12h.01M12 12h.01M19 12h.01', back: 'M15 5l-7 7 7 7', down: 'M5 9l7 7 7-7', right: 'M9 5l7 7-7 7' };
 let toastT;
 function toast(msg) {
   const t = $('#toast'); t.textContent = msg; t.classList.add('on');
@@ -57,7 +58,7 @@ function safeUrl(s) {
 
 // ───────── 저장소 (기기 내부) ─────────
 let db;
-const S = { memos: new Map(), tags: new Map() };
+const S = { memos: new Map(), tags: new Map(), trash: new Map() }; // trash: deleted 시각이 찍힌 메모
 function openDB() {
   return new Promise((ok, no) => {
     const r = indexedDB.open('which-memo', 1);
@@ -106,8 +107,28 @@ function newMemo(kind) {
   return m;
 }
 const newItem = parent => ({ id: uid(), parent, text: '', state: 'idea', done: false, links: [] });
-async function removeMemo(m) {
-  S.memos.delete(m.id); dirty.delete(m.id);
+// ── 삭제와 휴지통 ──
+async function trashMemo(m) { // 휴지통으로 이동. 달 메모는 같은 달을 새로 만들 수 있도록 번호를 바꿔 보관합니다.
+  const t = { ...m, id: m.kind === 'spend' ? 'trash-' + uid() : m.id, deleted: Date.now() };
+  S.memos.delete(m.id); dirty.delete(m.id); S.trash.set(t.id, t);
+  try { await tx('memos', 'readwrite', o => { if (t.id !== m.id) o.delete(m.id); o.put(t); }); }
+  catch (e) { S.trash.delete(t.id); S.memos.set(m.id, m); saveFail(e); }
+}
+const mergeEntries = (a, b) => { const ids = new Set(a.map(e => e.id)); return [...a, ...b.filter(e => !ids.has(e.id))].sort((p, q) => p.at - q.at); };
+async function untrashMemo(t) { // 원래 폴더로. 같은 달 메모가 이미 있으면 기록을 합칩니다.
+  const { deleted, ...m } = t;
+  let merged = false;
+  if (m.kind === 'spend') {
+    m.id = `spend-${m.year}-${pad(m.month)}`;
+    const live = S.memos.get(m.id);
+    if (live) { m.entries = mergeEntries(live.entries, m.entries); m.created = Math.min(live.created, m.created); m.updated = Date.now(); merged = true; }
+  }
+  await tx('memos', 'readwrite', o => { if (t.id !== m.id) o.delete(t.id); o.put(m); }).catch(saveFail);
+  S.trash.delete(t.id); dirty.delete(m.id); S.memos.set(m.id, m);
+  return merged;
+}
+async function purge(m) { // 완전히 삭제
+  S.memos.delete(m.id); S.trash.delete(m.id); dirty.delete(m.id);
   await tx(['memos', 'photos'], 'readwrite', (a, b) => { a.delete(m.id); (m.photos || []).forEach(p => b.delete(p)); }).catch(saveFail);
 }
 function monthMemo() {
@@ -119,7 +140,16 @@ function monthMemo() {
   }
   return m;
 }
-const tagsOf = kind => [...S.tags.values()].filter(t => t.kind === kind).sort((a, b) => a.name.localeCompare(b.name, 'ko'));
+// 태그의 '최근' = 메모에 마지막으로 단 시각. 기록이 없는 예전 태그는 달린 메모의 작성 시각으로 봅니다.
+const usedAt = t => t.used || Math.max(0, ...[...S.memos.values()].filter(m => m.tags.includes(t.id)).map(m => m.created));
+const byRecent = ts => ts.map(t => [usedAt(t), t]).sort((a, b) => b[0] - a[0] || a[1].name.localeCompare(b[1].name, 'ko')).map(x => x[1]);
+const tagsOf = kind => byRecent([...S.tags.values()].filter(t => t.kind === kind));
+const namesOf = m => m.tags.map(t => S.tags.get(t)).filter(Boolean).map(t => '#' + t.name);
+const autoTags = m => m.kind === 'spend' ? [] : linksOf(m).length ? [URL_TAG] : namesOf(m).length ? [] : [NO_TAG];
+const isUntagged = m => autoTags(m)[0] === NO_TAG;
+const reserved = n => ['태그없음', 'url'].includes(n.replace(/\s/g, '').toLowerCase());
+// 한글을 자모로 풀어 비교해, 글자를 완성하기 전에도 검색됩니다.
+const norm = s => s.replace(/^\s*#+/, '').replace(/\s/g, '').normalize('NFKD').toLowerCase();
 const linksOf = m => m.kind === 'scratch' ? m.items.flatMap(i => i.links.map(l => ({ ...l, item: i, memo: m }))) : [];
 
 // 사진: 긴 변 2048px JPEG로 줄여 저장
@@ -186,21 +216,29 @@ function ask({ title, text, options = [], fields = [], submit, submitLabel = '�
   if (inputs[0]) inputs[0].focus();
 }
 
+const start = kind => go({ v: 'memo', id: newMemo(kind).id });
+// 폴더 안의 + 버튼: 종류를 묻는 질문은 건너뛰고 그다음 단계부터
+const addIn = { inout: () => askInout(false), scratch: () => start('scratch'), spend: () => askSpend(false) };
+const addButton = fn => h('button', { class: 'add', 'aria-label': '새 메모', onclick: fn }, icon(I.plus));
+
 // 앱을 열면 가장 먼저 나오는 질문
 function question(launch) {
   const back = view().v === 'memo' ? '보던 메모로 돌아가기' : '메모 보기';
   const again = () => question(launch);
-  const start = kind => go({ v: 'memo', id: newMemo(kind).id });
   ask({ title: 'Which memo is this about?', launch, close: back, options: [
-    { label: 'In & Out', cls: 'b-inout', keep: true, fn: () => ask({ title: 'In & Out', launch, close: '뒤로', onClose: again, options: [
-      { label: 'Input', cls: 'b-inout', fn: () => start('input') },
-      { label: 'Output', cls: 'b-inout', fn: () => start('output') }] }) },
+    { label: 'In & Out', cls: 'b-inout', keep: true, fn: () => askInout(launch, again) },
     { label: 'Scratching', cls: 'b-scratch', fn: () => start('scratch') },
     { label: 'Spending log', cls: 'b-spend', keep: true, fn: () => askSpend(launch, again) }] });
 }
+// onClose가 있으면 앞 질문으로 돌아가고, 없으면(폴더에서 시작) 닫습니다.
+function askInout(launch, onClose) {
+  ask({ title: 'In & Out', launch, close: onClose ? '뒤로' : '취소', onClose, options: [
+    { label: 'Input', cls: 'b-inout', fn: () => start('input') },
+    { label: 'Output', cls: 'b-inout', fn: () => start('output') }] });
+}
 function askSpend(launch, onClose) {
   const again = () => askSpend(launch, onClose);
-  ask({ title: 'Spending log', launch, close: '뒤로', onClose, options: [
+  ask({ title: 'Spending log', launch, close: onClose ? '뒤로' : '취소', onClose, options: [
     { label: '새로운 달', cls: 'b-spend', fn: () => go({ v: 'memo', id: monthMemo().id }) },
     { label: '지출', cls: 'b-spend', keep: true, fn: () => askAmount('out', launch, again) },
     { label: '수입', cls: 'b-spend', keep: true, fn: () => askAmount('in', launch, again) }] });
@@ -238,7 +276,7 @@ function leave() {
     }
     if (n !== m.items.length && m.items.length) { dirty.set(m.id, m); }
   }
-  if (isEmpty(m)) removeMemo(m); else flush();
+  if (isEmpty(m)) purge(m); else flush();
 }
 window.addEventListener('popstate', () => { closeLayer(); render(); });
 
@@ -246,9 +284,10 @@ function render(keepScroll) {
   const r = view();
   if (current && !(r.v === 'memo' && r.id === current.id)) leave();
   const A = $('#app');
-  const page = { home, folder, tag: tagView, links: linksView, memo: memoView, backup: backupView }[r.v] || home;
+  const page = { home, folder, tag: tagView, links: linksView, memo: memoView, backup: backupView, trash: trashView, trashed: trashedView }[r.v] || home;
   A.replaceChildren(...[].concat(page(r)).flat(9).filter(Boolean));
-  if (r.v !== 'memo' && r.v !== 'backup') A.append(h('button', { class: 'add', 'aria-label': '새 메모', onclick: () => question(false) }, icon(I.plus)));
+  if (r.v === 'folder') A.append(addButton(addIn[r.f]));
+  else if (['home', 'tag', 'links'].includes(r.v)) A.append(addButton(() => question(false)));
   A.querySelectorAll('textarea').forEach(grow);
   if (!keepScroll) scrollTo(0, 0);
   if (r.v === 'memo' && current && isEmpty(current)) { const t = A.querySelector('textarea'); t && t.focus(); }
@@ -259,61 +298,88 @@ function grow(t) { t.style.height = 'auto'; t.style.height = t.scrollHeight + 'p
 const sorted = f => [...S.memos.values()].filter(m => !isEmpty(m) && f(m)).sort((a, b) =>
   a.kind === 'spend' && b.kind === 'spend' ? b.id.localeCompare(a.id) : b.updated - a.updated);
 
-function home() {
-  const names = new Map();
-  for (const t of S.tags.values()) {
-    const n = sorted(m => m.tags.includes(t.id)).length;
-    names.set(t.name, (names.get(t.name) || 0) + n);
+// 태그 찾기: 평소엔 최근 5개, 검색하면 전체에서. items: [{ text, label, on, fn }] (최근순)
+function tagFinder(items, autos) {
+  const box = h('div', { class: 'chips' });
+  const inp = h('input', { type: 'text', class: 'search', placeholder: '태그 검색', autocomplete: 'off', autocapitalize: 'off', enterkeyhint: 'search', 'aria-label': '태그 검색',
+    oninput: () => draw(), onkeydown: e => { if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) inp.blur(); } });
+  const chip = (x, auto) => h('button', { class: 'chip' + (auto ? ' auto' : '') + (x.on ? ' on' : ''), 'aria-pressed': x.on == null ? null : String(x.on), onclick: x.fn }, x.label);
+  function draw() {
+    const q = norm(inp.value), hit = x => norm(x.text).includes(q);
+    const shown = q ? items.filter(hit) : [...items.filter(x => x.on), ...items.filter(x => !x.on)].slice(0, RECENT);
+    const extra = q ? autos.filter(hit) : autos;
+    box.replaceChildren(...shown.map(x => chip(x)), ...extra.map(x => chip(x, true)),
+      ...(q && !shown.length && !extra.length ? [h('p', { class: 'note' }, '찾는 태그가 없어요.')] : []));
   }
-  const nLinks = sorted(() => true).flatMap(linksOf).length;
+  draw();
+  return items.length || autos.length ? [items.length > 0 && inp, box] : null;
+}
+
+function home() {
+  const all = sorted(() => true), names = new Map();
+  for (const t of byRecent([...S.tags.values()])) names.set(t.name, (names.get(t.name) || 0) + all.filter(m => m.tags.includes(t.id)).length);
+  const none = all.filter(isUntagged).length, urls = all.flatMap(linksOf).length;
   return [
-    h('div', { class: 'bar' }, h('div', { class: 'sp' }), h('button', { onclick: () => go({ v: 'backup' }) }, '백업')),
+    h('div', { class: 'bar' }, h('div', { class: 'sp' }), h('button', { onclick: () => go({ v: 'trash' }) }, '휴지통'), h('button', { onclick: () => go({ v: 'backup' }) }, '백업')),
     h('div', {}, Object.keys(FOLDERS).map(f => h('button', { class: 'folder b-' + f, onclick: () => go({ v: 'folder', f }) },
       FOLDERS[f], h('span', {}, String(sorted(m => folderOf(m.kind) === f).length))))),
     h('h2', {}, '전체 폴더 태그'),
-    names.size || nLinks ? h('div', { class: 'chips' },
-      [...names].sort((a, b) => a[0].localeCompare(b[0], 'ko')).map(([n, c]) => h('button', { class: 'chip', onclick: () => go({ v: 'tag', name: n }) }, `#${n} ${c}`)),
-      nLinks > 0 && h('button', { class: 'chip', onclick: () => go({ v: 'links' }) }, `${REF} ${nLinks}`))
-      : h('p', { class: 'note' }, '메모에 태그를 달면 여기서 한꺼번에 모아볼 수 있어요.')
+    tagFinder([...names].map(([n, c]) => ({ text: n, label: `#${n} ${c}`, fn: () => go({ v: 'tag', name: n }) })), [
+      none && { text: NO_TAG, label: `${NO_TAG} ${none}`, fn: () => go({ v: 'tag', none: true }) },
+      urls && { text: URL_TAG, label: `${URL_TAG} ${urls}`, fn: () => go({ v: 'links' }) }].filter(Boolean))
+      || h('p', { class: 'note' }, '메모에 태그를 달면 여기서 한꺼번에 모아볼 수 있어요.')
   ];
 }
-function memoRow(m) {
-  const names = m.tags.map(id => S.tags.get(id)).filter(Boolean).map(t => '#' + t.name).join(' ');
-  if (m.kind === 'spend') return h('button', { class: 'row', onclick: () => go({ v: 'memo', id: m.id }) },
-    h('div', { class: 'tx' }, h('b', {}, monthTitle(m)), h('small', {}, `합계 ${signed(sumOf(m))}`)));
+function memoRow(m, open = () => go({ v: 'memo', id: m.id }), when = stamp(m.updated)) {
+  const names = [...namesOf(m), ...autoTags(m)].join(' ');
+  if (m.kind === 'spend') return h('button', { class: 'row', onclick: open },
+    h('div', { class: 'tx' }, h('b', {}, monthTitle(m)), h('small', {}, m.deleted ? [h('span', { class: 'k-spend' }, KINDS.spend), ' ', when] : `합계 ${signed(sumOf(m))}`)));
   const first = m.kind === 'scratch' ? (m.items.find(i => i.text.trim()) || { text: '(링크만 있는 메모)' }).text
     : m.body.trim().split('\n')[0] || '(사진만 있는 메모)';
-  return h('button', { class: 'row', onclick: () => go({ v: 'memo', id: m.id }) },
-    h('div', { class: 'tx' }, h('b', {}, first), h('small', {}, h('span', { class: 'k-' + m.kind }, KINDS[m.kind]), ' ', stamp(m.updated)), names && h('small', {}, names)),
+  return h('button', { class: 'row', onclick: open },
+    h('div', { class: 'tx' }, h('b', {}, first), h('small', {}, h('span', { class: 'k-' + m.kind }, KINDS[m.kind]), ' ', when), names && h('small', {}, names)),
     m.photos && m.photos[0] && photoEl(m.photos[0]));
 }
-const listOf = ms => ms.length ? h('div', { class: 'list' }, ms.map(memoRow)) : h('p', { class: 'empty' }, '아직 메모가 없어요. 오른쪽 아래 + 버튼으로 적어보세요.');
+const listOf = ms => ms.length ? h('div', { class: 'list' }, ms.map(m => memoRow(m))) : h('p', { class: 'empty' }, '아직 메모가 없어요. 오른쪽 아래 + 버튼으로 적어보세요.');
 
-function folder({ f, sub, tag }) {
+function folder({ f, sub, tag, years }) {
+  if (f === 'spend') return [bar(), h('h1', {}, FOLDERS.spend), yearList(years || {})];
   const kinds = f === 'inout' ? (sub ? [sub] : ['input', 'output']) : [f];
-  const tags = kinds.flatMap(tagsOf);
-  if (tag && !tags.some(t => t.id === tag)) tag = null;
-  const ms = sorted(m => kinds.includes(m.kind) && (!tag || m.tags.includes(tag)));
-  const refs = f === 'scratch' && sorted(m => m.kind === 'scratch').some(m => linksOf(m).length);
+  const tags = byRecent(kinds.flatMap(tagsOf));
+  if (tag !== 'none' && !tags.some(t => t.id === tag)) tag = null;
+  const all = sorted(m => kinds.includes(m.kind));
+  const pick = id => () => setView({ tag: tag === id ? null : id });
+  const urls = all.flatMap(linksOf).length;
   return [bar(), h('h1', {}, FOLDERS[f]),
     f === 'inout' && h('div', { class: 'seg' }, [[null, '전체'], ['input', 'Input'], ['output', 'Output']].map(([k, n]) =>
       h('button', { class: (sub || null) === k && 'on', 'aria-pressed': String((sub || null) === k), onclick: () => setView({ sub: k, tag: null }) }, n))),
-    (tags.length > 0 || refs) && h('div', { class: 'chips' },
-      tags.map(t => h('button', { class: 'chip' + (tag === t.id ? ' on' : ''), 'aria-pressed': String(tag === t.id), onclick: () => setView({ tag: tag === t.id ? null : t.id }) },
-        '#' + t.name + (f === 'inout' && !sub ? ` · ${KINDS[t.kind]}` : ''))),
-      refs && h('button', { class: 'chip', onclick: () => go({ v: 'links' }) }, REF)),
-    listOf(ms)];
+    tagFinder(tags.map(t => ({ text: t.name, label: '#' + t.name + (f === 'inout' && !sub ? ` · ${KINDS[t.kind]}` : ''), on: tag === t.id, fn: pick(t.id) })), [
+      (tag === 'none' || all.some(isUntagged)) && { text: NO_TAG, label: NO_TAG, on: tag === 'none', fn: pick('none') },
+      urls && { text: URL_TAG, label: `${URL_TAG} ${urls}`, fn: () => go({ v: 'links' }) }].filter(Boolean)),
+    listOf(all.filter(m => !tag || (tag === 'none' ? isUntagged(m) : m.tags.includes(tag))))];
 }
-function tagView({ name }) {
+// Spending log: 연도별로 묶어 펼치고 접기. 처음엔 올해(없으면 가장 최근 연도)만 펼칩니다.
+function yearList(open) {
+  const ms = sorted(m => m.kind === 'spend'), ys = [...new Set(ms.map(m => m.year))];
+  if (!ms.length) return listOf(ms);
+  const first = ys.includes(new Date().getFullYear()) ? new Date().getFullYear() : ys[0];
+  return ys.map(y => {
+    const on = open[y] ?? y === first, g = ms.filter(m => m.year === y);
+    return h('section', { class: 'year' },
+      h('button', { class: 'yhead', 'aria-expanded': String(on), onclick: () => setView({ years: { ...open, [y]: !on } }) }, icon(on ? I.down : I.right), `${y}년`, h('span', {}, String(g.length))),
+      on && listOf(g));
+  });
+}
+function tagView({ name, none }) {
   const ids = [...S.tags.values()].filter(t => t.name === name).map(t => t.id);
-  const ms = sorted(m => m.tags.some(t => ids.includes(t)));
+  const ms = sorted(m => none ? isUntagged(m) : m.tags.some(t => ids.includes(t)));
   const groups = Object.keys(FOLDERS).map(f => [f, ms.filter(m => folderOf(m.kind) === f)]).filter(g => g[1].length);
-  return [bar(), h('h1', {}, '#' + name), groups.length ? groups.map(([f, g]) => [h('h2', {}, FOLDERS[f]), listOf(g)])
-    : h('p', { class: 'empty' }, '이 태그가 달린 메모가 없어요.')];
+  return [bar(), h('h1', {}, none ? NO_TAG : '#' + name), groups.length ? groups.map(([f, g]) => [h('h2', {}, FOLDERS[f]), listOf(g)])
+    : h('p', { class: 'empty' }, '여기에 해당하는 메모가 없어요.')];
 }
 function linksView() {
   const ls = sorted(() => true).flatMap(linksOf);
-  return [bar(), h('h1', {}, REF), ls.length ? h('div', { class: 'list' }, ls.map(l => h('div', { class: 'linkrow' }, linkEl(l),
+  return [bar(), h('h1', {}, URL_TAG), ls.length ? h('div', { class: 'list' }, ls.map(l => h('div', { class: 'linkrow' }, linkEl(l),
     h('button', { onclick: () => go({ v: 'memo', id: l.memo.id }) }, (l.item.text.trim() || '적어둔 메모') + ' 열기'))))
     : h('p', { class: 'empty' }, '아직 걸어둔 링크가 없어요.')];
 }
@@ -321,25 +387,31 @@ let leftByApp = 0; // 링크·공유처럼 앱이 스스로 화면을 벗어난 
 const linkEl = l => h('a', { href: l.url, target: '_blank', rel: 'noopener noreferrer', onclick: () => { leftByApp = Date.now(); } }, l.name || l.url.replace(/^https?:\/\/(www\.)?/, '').replace(/\/$/, ''));
 
 // ───────── 메모 ─────────
+function askDelete(m) {
+  const gone = job => { current = null; job.catch(() => {}); back(); };
+  if (isEmpty(m)) { closeLayer(); return gone(purge(m)); } // 아직 아무것도 안 쓴 메모
+  if (S.trash.size >= TRASH_MAX) return ask({ title: '휴지통의 용량을 확인해주세요', text: `휴지통에는 메모를 ${TRASH_MAX}개까지 보관할 수 있어요. 이 메모는 삭제되지 않았어요.`, close: '닫기',
+    options: [{ label: '휴지통 열기', cls: 'main', fn: () => go({ v: 'trash' }) }] });
+  ask({ title: '이 메모를 삭제할까요?', text: '휴지통으로 옮겨져요. 휴지통에서 되돌릴 수 있어요.', options: [{ label: '삭제', cls: 'danger', fn: () => gone(trashMemo(m)) }] });
+}
 function memoView({ id }) {
   const m = S.memos.get(id);
   if (!m) return [bar(), h('p', { class: 'empty' }, '삭제되었거나 비어 있던 메모예요.')];
   current = m;
   const menu = h('button', { 'aria-label': '메모 메뉴', onclick: () => ask({ title: m.kind === 'spend' ? monthTitle(m) : '이 메모', close: '닫기', options: [
     { label: '내보내기', cls: 'small', keep: true, fn: () => isEmpty(m) ? (closeLayer(), toast('아직 내용이 없어요.')) : askFormat([m]) },
-    { label: '메모 삭제', cls: 'small danger', keep: true, fn: () => ask({ title: '이 메모를 삭제할까요?', text: '삭제하면 되돌릴 수 없어요.', options: [
-      { label: '삭제', cls: 'danger', fn: () => { current = null; removeMemo(m); back(); } }] }) }] }) }, icon(I.dots));
+    { label: '메모 삭제', cls: 'small danger', keep: true, fn: () => askDelete(m) }] }) }, icon(I.dots));
   if (m.kind === 'spend') return [bar(menu), h('h1', {}, monthTitle(m)), h('p', { class: 'note' }, '합계'), h('p', { class: 'total' }, signed(sumOf(m))),
     m.entries.length ? h('div', { class: 'list' }, m.entries.map(e => {
       const [a, b, c] = entryParts(e);
       return h('button', { class: 'entry', onclick: () => editEntry(m, e) }, a, h('span', { class: e.type }, b), c);
     })) : h('p', { class: 'empty' }, '아직 기록이 없어요. 지출이나 수입을 적으면 여기에 쌓여요.'),
-    h('button', { class: 'add', 'aria-label': '새 메모', onclick: () => question(false) }, icon(I.plus))];
+    addButton(addIn.spend)];
 
   const tagRow = h('div', { class: 'chips' });
   const drawTags = () => tagRow.replaceChildren(
     ...m.tags.map(t => S.tags.get(t)).filter(Boolean).map(t => h('button', { class: 'chip', onclick: () => tagSheet(m, drawTags) }, '#' + t.name)),
-    ...(linksOf(m).length ? [h('button', { class: 'chip', onclick: () => go({ v: 'links' }) }, REF)] : []));
+    ...autoTags(m).map(n => h('button', { class: 'chip auto', onclick: () => n === URL_TAG ? go({ v: 'links' }) : tagSheet(m, drawTags) }, n)));
   drawTags();
   const tagBtn = h('button', { onclick: () => tagSheet(m, drawTags) }, '태그');
   const head = [h('p', { class: 'meta' }, h('span', { class: 'k-' + m.kind }, KINDS[m.kind]), ' ', stamp(m.created)), tagRow];
@@ -360,12 +432,12 @@ function memoView({ id }) {
     oninput: () => { m.body = ta.value; grow(ta); touch(m); } });
   return [bar(h('button', { onclick: () => file.click() }, '사진'), tagBtn, menu), head, ta, grid, file];
 }
-function viewer(m, p, redraw) {
+function viewer(m, p, redraw) { // redraw가 없으면 보기 전용(휴지통)
   const L = $('#layer'); L.className = '';
   L.replaceChildren(h('div', { class: 'viewer' }, photoEl(p),
-    h('button', { class: 'opt danger', onclick: () => ask({ title: '이 사진을 뺄까요?', text: '되돌릴 수 없어요.', options: [{ label: '사진 삭제', cls: 'danger', fn: () => {
+    redraw && h('button', { class: 'opt danger', onclick: () => ask({ title: '이 사진을 뺄까요?', text: '되돌릴 수 없어요.', options: [{ label: '사진 삭제', cls: 'danger', fn: () => {
       m.photos = m.photos.filter(x => x !== p); touch(m); flush().then(() => del('photos', p)); redraw();
-    } }] }) }, '사진 삭제'),
+    } }] }) }, '사진 삭제') || '',
     h('button', { class: 'opt main', onclick: closeLayer }, '닫기')));
 }
 function editEntry(m, e) {
@@ -379,35 +451,49 @@ function editEntry(m, e) {
       { label: '삭제', cls: 'danger', fn: () => { m.entries = m.entries.filter(x => x !== e); touch(m); flush(); render(true); } }] }) }] });
 }
 
-// 태그 선택·생성 (종류별로 분리)
+// 태그 선택·검색·생성 (종류별로 분리)
 function tagSheet(m, redraw) {
   const kind = m.kind, again = () => tagSheet(m, redraw);
-  const box = h('div', {}), inp = h('input', { type: 'text', placeholder: '새 태그 이름', autocomplete: 'off', enterkeyhint: 'done', 'aria-label': '새 태그 이름' });
-  const clean = s => s.replace(/^#+/, '').trim();
+  const order = tagsOf(kind); // 고르는 동안 순서가 바뀌지 않도록 열 때 한 번만 정렬
+  const box = h('div', {}), inp = h('input', { type: 'text', placeholder: '태그 검색 또는 새로 만들기', autocomplete: 'off', autocapitalize: 'off', enterkeyhint: 'done', 'aria-label': '태그 검색 또는 새로 만들기', oninput: () => draw() });
+  const clean = s => s.replace(/^[\s#]+/, '').trim();
+  const attach = t => { if (!m.tags.includes(t.id)) m.tags.push(t.id); t.used = Date.now(); put('tags', t).catch(() => {}); touch(m); };
   const create = () => {
     const name = clean(inp.value); if (!name) return;
-    let t = tagsOf(kind).find(x => x.name === name);
-    if (!t) { t = { id: uid(), kind, name }; S.tags.set(t.id, t); put('tags', t).catch(() => {}); }
-    if (!m.tags.includes(t.id)) m.tags.push(t.id);
-    touch(m); inp.value = ''; draw(); redraw();
+    let t = order.find(x => x.name === name);
+    if (!t) {
+      if (reserved(name)) return toast('자동으로 붙는 태그라 직접 만들 수 없어요.');
+      t = { id: uid(), kind, name }; S.tags.set(t.id, t); order.unshift(t);
+    }
+    attach(t); inp.value = ''; draw(); redraw();
   };
   inp.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); create(); } });
-  const draw = () => box.replaceChildren(...tagsOf(kind).map(t => h('div', { class: 'tagline' },
-    h('button', { class: 'opt small' + (m.tags.includes(t.id) ? ' on' : ''), 'aria-pressed': String(m.tags.includes(t.id)), onclick: () => {
-      m.tags = m.tags.includes(t.id) ? m.tags.filter(x => x !== t.id) : [...m.tags, t.id]; touch(m); draw(); redraw();
-    } }, '#' + t.name),
-    h('button', { class: 'more', 'aria-label': t.name + ' 태그 수정', onclick: () => ask({ title: '태그 수정', close: '뒤로', onClose: again, submitLabel: '이름 저장',
-      fields: [{ value: t.name }], submit: v => {
-        v = clean(v); if (!v) return;
-        if (tagsOf(kind).some(x => x !== t && x.name === v)) return toast('같은 이름의 태그가 이미 있어요.');
-        t.name = v; put('tags', t).catch(() => {}); redraw(); again();
-      },
-      options: [{ label: '태그 삭제', cls: 'small danger', keep: true, fn: () => ask({ title: `#${t.name} 태그를 삭제할까요?`, text: '메모는 그대로 남고 태그만 사라져요.', close: '뒤로', onClose: again, options: [
-        { label: '삭제', cls: 'danger', keep: true, fn: () => {
-          S.tags.delete(t.id); del('tags', t.id).catch(() => {});
-          for (const x of S.memos.values()) if (x.tags.includes(t.id)) { x.tags = x.tags.filter(i => i !== t.id); dirty.set(x.id, x); }
-          flush(); redraw(); again();
-        } }] }) }] }) }, icon(I.dots)))));
+  const removeTag = t => {
+    S.tags.delete(t.id); del('tags', t.id).catch(() => {});
+    const strip = x => { x.tags = x.tags.filter(i => i !== t.id); };
+    for (const x of S.memos.values()) if (x.tags.includes(t.id)) { strip(x); dirty.set(x.id, x); }
+    for (const x of S.trash.values()) if (x.tags.includes(t.id)) { strip(x); put('memos', x).catch(() => {}); }
+    flush(); redraw(); again();
+  };
+  const edit = t => ask({ title: '태그 수정', close: '뒤로', onClose: again, submitLabel: '이름 저장', fields: [{ value: t.name }],
+    submit: v => {
+      v = clean(v); if (!v) return;
+      if (v !== t.name && reserved(v)) return toast('자동으로 붙는 태그라 쓸 수 없는 이름이에요.');
+      if (order.some(x => x !== t && x.name === v)) return toast('같은 이름의 태그가 이미 있어요.');
+      t.name = v; put('tags', t).catch(() => {}); redraw(); again();
+    },
+    options: [{ label: '태그 삭제', cls: 'small danger', keep: true, fn: () => ask({ title: '이 태그가 적용된 메모상에서 지워집니다, 괜찮으십니까?', text: `#${t.name}`, close: '아니요', onClose: again,
+      options: [{ label: '예', cls: 'danger', keep: true, fn: () => removeTag(t) }] }) }] });
+  const draw = () => {
+    const q = norm(inp.value), on = t => m.tags.includes(t.id);
+    const shown = order.filter((t, i) => q ? norm(t.name).includes(q) : i < RECENT || on(t));
+    box.replaceChildren(...shown.map(t => h('div', { class: 'tagline' },
+      h('button', { class: 'opt small' + (on(t) ? ' on' : ''), 'aria-pressed': String(on(t)), onclick: () => {
+        if (on(t)) { m.tags = m.tags.filter(x => x !== t.id); touch(m); } else attach(t);
+        draw(); redraw();
+      } }, '#' + t.name),
+      h('button', { class: 'more', 'aria-label': t.name + ' 태그 수정', onclick: () => edit(t) }, icon(I.dots)))));
+  };
   draw();
   ask({ title: `${KINDS[kind]} 태그`, close: '닫기', extra: [h('label', { class: 'field' }, inp), h('button', { class: 'opt small main', onclick: create }, '태그 추가'), box] });
 }
@@ -494,6 +580,38 @@ function scratchBody(m, redrawTags) {
   return wrap;
 }
 
+// ───────── 휴지통 ─────────
+const trashList = () => [...S.trash.values()].sort((a, b) => b.deleted - a.deleted);
+const deletedAt = m => stamp(m.deleted) + ' 삭제';
+function trashView() {
+  const ms = trashList();
+  const empty = h('button', { onclick: () => ask({ title: '휴지통을 비울까요?', text: `메모 ${ms.length}개가 완전히 삭제되고 되돌릴 수 없어요.`, options: [
+    { label: '비우기', cls: 'danger', fn: async () => { await Promise.all(ms.map(m => purge(m).catch(() => {}))); render(); } }] }) }, '비우기');
+  return [bar(ms.length > 0 && empty), h('h1', {}, '휴지통'), h('p', { class: 'note' }, `${ms.length} / ${TRASH_MAX}개`), h('br'),
+    ms.length ? h('div', { class: 'list' }, ms.map(m => memoRow(m, () => go({ v: 'trashed', id: m.id }), deletedAt(m)))) : h('p', { class: 'empty' }, '휴지통이 비어 있어요.')];
+}
+function trashedView({ id }) { // 보기 전용
+  const m = S.trash.get(id);
+  if (!m) return [bar(), h('p', { class: 'empty' }, '휴지통에 없는 메모예요.')];
+  const body = m.kind === 'spend' ? [h('h1', {}, monthTitle(m)), h('p', { class: 'note' }, '합계'), h('p', { class: 'total' }, signed(sumOf(m))),
+      m.entries.length > 0 && h('div', { class: 'list' }, m.entries.map(e => { const [a, b, c] = entryParts(e); return h('div', { class: 'entry' }, a, h('span', { class: e.type }, b), c); }))]
+    : m.kind === 'scratch' ? trashedItems(m)
+    : [h('div', { class: 'read' }, m.body), m.photos.length > 0 && h('div', { class: 'photos' }, m.photos.map(p => h('button', { 'aria-label': '사진 크게 보기', onclick: () => viewer(m, p) }, photoEl(p))))];
+  return [bar(), h('p', { class: 'meta' }, h('span', { class: 'k-' + m.kind }, KINDS[m.kind]), ' ', deletedAt(m)),
+    m.kind !== 'spend' && h('div', { class: 'chips' }, namesOf(m).map(n => h('span', { class: 'chip' }, n)), autoTags(m).map(n => h('span', { class: 'chip auto' }, n))),
+    body, h('div', { class: 'actions' },
+      h('button', { class: 'opt main', onclick: async () => {
+        try { const merged = await untrashMemo(m); back(); toast(merged ? `이미 있던 ${monthTitle(m)} 메모에 합쳤어요.` : `${FOLDERS[folderOf(m.kind)]} 폴더로 되돌렸어요.`); } catch { /* 저장 실패 안내는 이미 표시됨 */ }
+      } }, '원래 폴더로 되돌리기'),
+      h('button', { class: 'opt danger', onclick: () => ask({ title: '완전히 삭제할까요?', text: '되돌릴 수 없어요.', options: [
+        { label: '완전히 삭제', cls: 'danger', fn: () => { purge(m).catch(() => {}); back(); } }] }) }, '완전히 삭제'))];
+}
+function trashedItems(m) {
+  const out = [];
+  walk(m, (i, d) => out.push(h('div', { class: 'read ' + i.state, 'data-d': Math.min(d, 6) }, MARK(i) + i.text, i.links.map(l => [' ', linkEl(l)]))));
+  return h('div', {}, out);
+}
+
 // ───────── 백업 ─────────
 function backupView() {
   const all = sorted(() => true);
@@ -504,9 +622,9 @@ function backupView() {
     h('h2', {}, '내보내기'),
     h('div', { class: 'list' }, pick('전체', all), Object.keys(FOLDERS).map(f => pick(FOLDERS[f], all.filter(m => folderOf(m.kind) === f)))),
     h('h2', {}, '복원'),
-    h('p', { class: 'note' }, '홈 화면에서 이 앱을 지우면 메모도 함께 지워져요. 복원용 파일을 따로 보관해두면 다시 설치하거나 폰을 바꿔도 사진과 태그까지 되살릴 수 있어요.'), h('br'),
+    h('p', { class: 'note' }, '홈 화면에서 이 앱을 지우면 메모도 함께 지워져요. 복원용 파일을 따로 보관해두면 다시 설치하거나 폰을 바꿔도 사진, 태그, 휴지통까지 되살릴 수 있어요.'), h('br'),
     h('div', { class: 'list' },
-      h('button', { class: 'row', onclick: () => all.length ? make('복원용 파일', () => jsonFile()) : toast('내보낼 메모가 없어요.') }, h('div', { class: 'tx' }, h('b', {}, '복원용 파일 만들기'))),
+      h('button', { class: 'row', onclick: () => all.length || S.trash.size ? make('복원용 파일', () => jsonFile()) : toast('내보낼 메모가 없어요.') }, h('div', { class: 'tx' }, h('b', {}, '복원용 파일 만들기'))),
       h('button', { class: 'row', onclick: () => file.click() }, h('div', { class: 'tx' }, h('b', {}, '복원용 파일 불러오기')))), file];
 }
 function askFormat(ms) {
@@ -540,7 +658,7 @@ function download(f) {
 }
 const MARK = i => i.state === 'todo' ? (i.done ? '[x] ' : '[ ] ') : i.state === 'drop' ? '- (취소) ' : i.state === 'later' ? '- (나중) ' : '- ';
 function walk(m, fn, parent = null, depth = 0) { m.items.filter(i => i.parent === parent).forEach(i => { fn(i, depth); walk(m, fn, i.id, depth + 1); }); }
-const tagText = m => [...m.tags.map(t => S.tags.get(t)).filter(Boolean).map(t => '#' + t.name), ...(linksOf(m).length ? [REF] : [])].join('  ');
+const tagText = m => [...namesOf(m), ...autoTags(m)].join('  ');
 const titleOf = m => m.kind === 'spend' ? `[${monthTitle(m)}]` : `[${KINDS[m.kind]}] ${stamp(m.created)}`;
 function memoText(m) {
   const out = [titleOf(m)];
@@ -638,7 +756,7 @@ async function pdf(ms) {
 // 복원용 파일
 function b64(buf) { const u = new Uint8Array(buf); let s = ''; for (let i = 0; i < u.length; i += 32768) s += String.fromCharCode(...u.subarray(i, i + 32768)); return btoa(s); }
 async function jsonFile() {
-  const ms = sorted(() => true), parts = [`{"app":"which-memo","v":1,"tags":${JSON.stringify([...S.tags.values()])},"memos":${JSON.stringify(ms)},"photos":[`];
+  const ms = [...sorted(() => true), ...S.trash.values()], parts = [`{"app":"which-memo","v":2,"tags":${JSON.stringify([...S.tags.values()])},"memos":${JSON.stringify(ms)},"photos":[`];
   let first = true;
   for (const m of ms) for (const id of m.photos || []) {
     const p = await getPhoto(id); if (!p) continue;
@@ -659,28 +777,33 @@ async function restore(file) {
       if (m.items) m.items.forEach(i => { i.links = i.links.filter(l => safeUrl(l.url)); });
     });
   } catch { return ask({ title: '복원용 파일이 아니에요', text: '이 앱에서 만든 .json 파일을 골라주세요.', close: '닫기' }); }
-  ask({ title: `메모 ${d.memos.length}개를 불러올까요?`, text: '지금 있는 메모는 지워지지 않고 합쳐져요. 같은 메모가 있으면 더 최근에 고친 쪽이 남아요.', options: [{ label: '불러오기', cls: 'main', keep: true, fn: async () => {
+  const nTrash = d.memos.filter(m => m.deleted).length;
+  ask({ title: `메모 ${d.memos.length - nTrash}개를 불러올까요?`, text: (nTrash ? `휴지통에 있던 메모 ${nTrash}개도 휴지통으로 함께 불러와요.\n` : '') + '지금 있는 메모는 지워지지 않고 합쳐져요. 같은 메모가 있으면 더 최근에 고친 쪽이 남아요.', options: [{ label: '불러오기', cls: 'main', keep: true, fn: async () => {
     ask({ title: '불러오는 중', close: null });
     try {
       const map = new Map(), newTags = [];
       for (const t of d.tags) {
         const same = [...S.tags.values()].find(x => x.kind === t.kind && x.name === t.name);
-        if (same) map.set(t.id, same.id); else { const n = { id: S.tags.has(t.id) ? uid() : t.id, kind: t.kind, name: String(t.name) }; map.set(t.id, n.id); newTags.push(n); }
+        if (same) map.set(t.id, same.id); else { const n = { id: S.tags.has(t.id) ? uid() : t.id, kind: t.kind, name: String(t.name) }; if (t.used > 0) n.used = +t.used; map.set(t.id, n.id); newTags.push(n); }
       }
       const keep = [];
       for (const m of d.memos) {
         m.tags = [...new Set(m.tags.map(t => map.get(t)).filter(Boolean))];
-        const old = S.memos.get(m.id);
-        if (old && m.kind === 'spend') { // 같은 달은 기록을 합칩니다
-          const [a, b] = old.updated >= m.updated ? [old, m] : [m, old], ids = new Set(a.entries.map(e => e.id));
-          m.entries = [...a.entries, ...b.entries.filter(e => !ids.has(e.id))].sort((p, q) => p.at - q.at); m.updated = a.updated;
+        const old = S.memos.get(m.id), binned = S.trash.get(m.id);
+        if (m.deleted) { if (old || binned) continue; } // 휴지통 메모는 이 기기에 없을 때만 추가
+        else if (old && m.kind === 'spend') { // 같은 달은 기록을 합칩니다
+          const [a, b] = old.updated >= m.updated ? [old, m] : [m, old];
+          m.entries = mergeEntries(a.entries, b.entries); m.updated = a.updated;
         } else if (old && old.updated >= m.updated) continue;
+        else if (binned && binned.updated > m.updated) { // 휴지통에 더 최근 내용이 있으면 그 내용으로 되살립니다
+          const { deleted, ...rest } = binned; keep.push(rest); continue;
+        }
         keep.push(m);
       }
       const want = new Set(keep.flatMap(m => m.photos || []));
       const photos = d.photos.filter(p => want.has(p.id)).map(p => ({ id: p.id, type: String(p.type), data: Uint8Array.from(atob(p.data), ch => ch.charCodeAt(0)).buffer }));
       await tx(['memos', 'tags', 'photos'], 'readwrite', (a, b, c) => { keep.forEach(m => a.put(m)); newTags.forEach(t => b.put(t)); photos.forEach(p => c.put(p)); });
-      newTags.forEach(t => S.tags.set(t.id, t)); keep.forEach(m => S.memos.set(m.id, m));
+      newTags.forEach(t => S.tags.set(t.id, t)); keep.forEach(m => { if (m.deleted) S.trash.set(m.id, m); else { S.trash.delete(m.id); dirty.delete(m.id); S.memos.set(m.id, m); } });
       closeLayer(); render(); toast('불러왔어요.');
     } catch (e) { console.error(e); ask({ title: '불러오지 못했어요', text: '지금 있던 메모는 그대로예요.', close: '닫기' }); }
   } }] });
@@ -703,7 +826,7 @@ window.addEventListener('pagehide', flush);
   try {
     db = await openDB();
     db.onversionchange = () => db.close();
-    (await tx('memos', 'readonly', o => o.getAll())).forEach(m => S.memos.set(m.id, m));
+    (await tx('memos', 'readonly', o => o.getAll())).forEach(m => (m.deleted ? S.trash : S.memos).set(m.id, m));
     (await tx('tags', 'readonly', o => o.getAll())).forEach(t => S.tags.set(t.id, t));
   } catch (e) {
     console.error(e);
